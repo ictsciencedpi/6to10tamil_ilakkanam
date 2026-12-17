@@ -1,0 +1,709 @@
+/* ==========================================================================
+   PRINT / SAVE AS PDF MODULE (A4 OFFLINE VIA window.print()) + FINAL QA v2
+   - Print Modal: (1) Question Paper Only | (2) Paper + Answer Key & Explanations
+   - Buttons on: Chapter Quiz cards, Class Mock cards, Final Combined Mock cards,
+                 Active Quiz screen, and Results screen
+   - Dedicated sibling #printSheet directly under <body> for reliable A4 pagination
+   - Final QA Audit checking duplicates, distractors, UI controls, Print & storage
+   Paste directly after initFinalMocksAndQA() inside <script>
+   ========================================================================== */
+(function initPrintModuleAndFinalQA() {
+  const TAMIL_LETTERS = ['அ', 'ஆ', 'இ', 'ஈ', 'உ', 'ஊ'];
+  let activePrintPayload = null;
+  let savedDocumentTitle = document.title;
+
+  /* ------------------------------------------------------------------------
+     1. INJECT #printSheet SIBLING & #printOptionsModal INTO <body>
+     ------------------------------------------------------------------------ */
+  function ensurePrintDOM() {
+    if (!document.getElementById('printSheet')) {
+      const sheet = document.createElement('div');
+      sheet.id = 'printSheet';
+      sheet.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(sheet);
+    }
+
+    if (!document.getElementById('printOptionsModal')) {
+      const modal = document.createElement('div');
+      modal.className = 'modal-overlay';
+      modal.id = 'printOptionsModal';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-labelledby', 'printModalHeading');
+      modal.innerHTML = `
+        <div class="modal-card print-modal-card">
+          <h3 id="printModalHeading">🖨️ அச்சிடு / PDF ஆகச் சேமி (Print / Save as PDF)</h3>
+          <div class="print-meta-box" id="printModalMeta"></div>
+
+          <div class="print-mode-group" id="printModeGroup">
+            <label class="print-mode-option selected" id="optPaperOnlyLabel">
+              <input type="radio" name="printMode" value="paper" checked />
+              <span>
+                <span class="print-mode-title">1. வினாத்தாள் மட்டும் (Question Paper Only)</span>
+                <span class="print-mode-desc">மாணவர் ஆஃப்லைன் தேர்வுக்காக — விடைகளும் விளக்கங்களும் மறைக்கப்படும் (A4 வடிவம்).</span>
+              </span>
+            </label>
+            <label class="print-mode-option" id="optWithKeyLabel">
+              <input type="radio" name="printMode" value="withKey" />
+              <span>
+                <span class="print-mode-title">2. வினாத்தாள் + விடைக்குறிப்பு &amp; விளக்கங்கள்</span>
+                <span class="print-mode-desc">வினாத்தாள் முடிந்தபின் தனிப் பக்கத்தில் (page-break-before) விடை அட்டவணை மற்றும் தமிழ் விளக்கங்கள் அச்சிடப்படும்.</span>
+              </span>
+            </label>
+          </div>
+
+          <label class="print-toggle-row">
+            <input type="checkbox" id="printShowTagsToggle" />
+            <span>வினாத்தாளில் MOT / HOT மற்றும் இயல் குறிப்புகளைக் காட்டுக</span>
+          </label>
+
+          <p style="font-size:11.5px; color:var(--text-muted); margin-top:6px;">
+            குறிப்பு: அச்சு சாளரத்தில் (Print Dialog) <strong>Save as PDF</strong> மற்றும் <strong>Paper size: A4</strong> என்பதைத் தேர்வு செய்யவும்.
+          </p>
+
+          <div class="modal-actions">
+            <button class="btn btn-secondary btn-sm" id="cancelPrintModalBtn" type="button">ரத்து செய் (Cancel)</button>
+            <button class="btn btn-primary btn-sm" id="confirmPrintModalBtn" type="button">🖨️ அச்சிடு / PDF சேமி</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+
+      const syncSelectedStyles = () => {
+        const selectedVal = (modal.querySelector('input[name="printMode"]:checked') || {}).value;
+        document.getElementById('optPaperOnlyLabel').classList.toggle('selected', selectedVal === 'paper');
+        document.getElementById('optWithKeyLabel').classList.toggle('selected', selectedVal === 'withKey');
+      };
+
+      modal.querySelectorAll('input[name="printMode"]').forEach((r) => {
+        r.addEventListener('change', syncSelectedStyles);
+      });
+
+      document.getElementById('cancelPrintModalBtn').addEventListener('click', () => {
+        modal.classList.remove('open');
+      });
+
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) modal.classList.remove('open');
+      });
+
+      document.getElementById('confirmPrintModalBtn').addEventListener('click', () => {
+        if (!activePrintPayload) return;
+        const mode = (modal.querySelector('input[name="printMode"]:checked') || {}).value || 'paper';
+        const showTagsOnPaper = !!document.getElementById('printShowTagsToggle').checked;
+        modal.classList.remove('open');
+        executePrint(activePrintPayload, mode, showTagsOnPaper);
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && modal.classList.contains('open')) {
+          modal.classList.remove('open');
+        }
+      });
+    }
+  }
+
+  ensurePrintDOM();
+
+  /* ------------------------------------------------------------------------
+     2. BUILD A4 PRINT SHEET HTML (Header + Questions + Optional Answer Key)
+     ------------------------------------------------------------------------ */
+  function sanitizeFilenameSlug(str) {
+    return String(str || 'tamil_ilakkanam_exam')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .replace(/\s+/g, '_')
+      .slice(0, 64);
+  }
+
+  function buildAnswerGridTableHtml(questions) {
+    const perRow = 5;
+    const rows = Math.ceil(questions.length / perRow);
+    let html = '<table class="pk-grid-table"><thead><tr>';
+    for (let c = 0; c < perRow; c++) {
+      html += '<th>எண்</th><th>விடை</th>';
+    }
+    html += '</tr></thead><tbody>';
+
+    for (let r = 0; r < rows; r++) {
+      html += '<tr>';
+      for (let c = 0; c < perRow; c++) {
+        const idx = r * perRow + c;
+        if (idx < questions.length) {
+          const q = questions[idx];
+          const letter = TAMIL_LETTERS[q.correctIndex] || (Number(q.correctIndex) + 1);
+          html += `<td><strong>${idx + 1}</strong></td><td><strong>${escapeHTML(letter)}</strong></td>`;
+        } else {
+          html += '<td></td><td></td>';
+        }
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
+    return html;
+  }
+
+  function buildPrintSheetHtml(payload, mode, showTagsOnPaper) {
+    const questions = Array.isArray(payload.questions) ? payload.questions : [];
+    const total = questions.length;
+    const timeMinutes = payload.timeMinutes || total;
+    const classLabel = payload.classLabel || `வகுப்பு ${appState.activeClass}`;
+    const includeKey = mode === 'withKey';
+
+    const headerHtml = `
+      <header class="print-exam-header">
+        <div class="print-board-line">தமிழ்நாடு சமச்சீர் கல்வி • தமிழ் இலக்கணம்</div>
+        <h1 class="print-exam-title">${escapeHTML(payload.title || 'இலக்கணத் தேர்வு')}</h1>
+        ${payload.subtitle ? `<p class="print-exam-subtitle">${escapeHTML(payload.subtitle)}</p>` : ''}
+
+        <div class="print-meta-bar">
+          <span>வகுப்பு: ${escapeHTML(classLabel)}</span>
+          <span>மொத்த வினாக்கள்: ${total}</span>
+          <span>நேரம்: ${timeMinutes} நிமிடங்கள்</span>
+          <span>மதிப்பெண்: ${total}</span>
+        </div>
+
+        <div class="print-student-grid">
+          <div>மாணவர் பெயர்: <span class="print-blank-line"></span></div>
+          <div>தேதி: <span class="print-blank-line print-blank-short"></span></div>
+          <div>பதிவு எண்: <span class="print-blank-line print-blank-short"></span></div>
+          <div>வகுப்பு / பிரிவு: <span class="print-blank-line print-blank-short"></span></div>
+          <div style="grid-column: span 2;">பெற்ற மதிப்பெண்: <span class="print-blank-line print-blank-short"></span> / ${total}</div>
+        </div>
+
+        <div class="print-instructions">
+          <strong>அறிவுரைகள்:</strong> அனைத்து வினாக்களுக்கும் விடையளிக்கவும். ஒவ்வொரு வினாவிற்கும் 1 மதிப்பெண். நான்கு விருப்பங்களில் (அ, ஆ, இ, ஈ) சரியான ஒன்றைத் தேர்ந்தெடுத்து வட்டமிடவும் / எழுதவும்.
+        </div>
+      </header>
+    `;
+
+    const questionsHtml = `
+      <section>
+        <div class="print-section-head">பகுதி – அ : கொள்குறி வகை வினாக்கள் (Multiple Choice Questions: 1–${total})</div>
+        ${questions.map((q, idx) => {
+          const opts = Array.isArray(q.options) ? q.options : [];
+          const maxLen = opts.reduce((m, o) => Math.max(m, String(o || '').length), 0);
+          const colsClass = maxLen <= 28 ? 'cols-2' : 'cols-1';
+          const tagBadges = showTagsOnPaper
+            ? `<span class="pq-tags">
+                ${q.sourceClass ? `<span class="print-tag">வ.${escapeHTML(q.sourceClass)}</span>` : ''}
+                ${q.tag ? `<span class="print-tag">${escapeHTML(String(q.tag).toUpperCase())}</span>` : ''}
+               </span>`
+            : '';
+
+          return `
+            <article class="pq-item">
+              <div class="pq-top">
+                <span class="pq-num">${idx + 1}.</span>
+                <div class="pq-text-wrap">
+                  <span class="pq-text">${escapeHTML(q.question)}</span>${tagBadges}
+                </div>
+              </div>
+              <div class="pq-options ${colsClass}">
+                ${opts.map((opt, oIdx) => `
+                  <div class="pq-opt">
+                    <span class="pq-opt-letter">${TAMIL_LETTERS[oIdx] || (oIdx + 1)})</span>
+                    <span>${escapeHTML(opt)}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </article>
+          `;
+        }).join('')}
+        ${includeKey ? '' : '<div class="print-end-marker">*** வினாத்தாள் முற்றும் ***</div>'}
+      </section>
+    `;
+
+    const answerKeyHtml = includeKey
+      ? `
+        <section class="print-answer-key-section">
+          <div class="print-exam-header" style="margin-bottom:8pt; padding:7pt 10pt;">
+            <div class="print-board-line">ஆசிரியர் / சுய மதிப்பீட்டுப் படிவம் (ANSWER KEY &amp; EXPLANATIONS)</div>
+            <h2 class="print-exam-title" style="font-size:12.5pt;">${escapeHTML(payload.title || 'இலக்கணத் தேர்வு')} — விடைக்குறிப்பு</h2>
+            <div class="print-exam-subtitle" style="margin:0;">வகுப்பு: ${escapeHTML(classLabel)} • மொத்த வினாக்கள்: ${total}</div>
+          </div>
+
+          <div class="print-section-head">விரைவு விடை அட்டவணை (Quick Answer Grid)</div>
+          ${buildAnswerGridTableHtml(questions)}
+
+          <div class="print-section-head">விரிவான விடைகள் &amp; தமிழ் விளக்கங்கள்</div>
+          ${questions.map((q, idx) => {
+            const opts = Array.isArray(q.options) ? q.options : [];
+            const cIdx = Number(q.correctIndex);
+            const letter = TAMIL_LETTERS[cIdx] || (cIdx + 1);
+            const ansText = opts[cIdx] !== undefined ? opts[cIdx] : '';
+
+            return `
+              <article class="pk-detail-item">
+                <div class="pk-detail-top">
+                  <span>வினா ${idx + 1}:</span>
+                  ${q.sourceClass ? `<span class="print-tag">வகுப்பு ${escapeHTML(q.sourceClass)}</span>` : ''}
+                  ${q.chapter ? `<span class="print-tag">${escapeHTML(q.chapter)}</span>` : ''}
+                  ${q.tag ? `<span class="print-tag">${escapeHTML(String(q.tag).toUpperCase())}</span>` : ''}
+                </div>
+                <div class="pk-correct-ans">✓ சரியான விடை: ${escapeHTML(letter)}) ${escapeHTML(ansText)}</div>
+                ${q.explanation ? `<div class="pk-exp"><strong>விளக்கம்:</strong> ${escapeHTML(q.explanation)}</div>` : ''}
+              </article>
+            `;
+          }).join('')}
+          <div class="print-end-marker">*** விடைக்குறிப்பு முற்றும் ***</div>
+        </section>
+      `
+      : '';
+
+    return headerHtml + questionsHtml + answerKeyHtml;
+  }
+
+  function executePrint(payload, mode, showTagsOnPaper) {
+    ensurePrintDOM();
+    const sheet = document.getElementById('printSheet');
+    sheet.innerHTML = buildPrintSheetHtml(payload, mode, showTagsOnPaper);
+    document.body.classList.add('has-print-sheet');
+
+    savedDocumentTitle = document.title;
+    const suffix = mode === 'withKey' ? '_with_answer_key' : '_question_paper';
+    document.title = sanitizeFilenameSlug((payload.suggestedFilename || payload.title || 'tamil_ilakkanam') + suffix);
+
+    // Wait two frames so layout settles before Chrome/Edge print preview captures pages
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        window.print();
+      }, 60);
+    });
+  }
+
+  // Restore page title cleanly after print dialog closes
+  window.addEventListener('afterprint', () => {
+    document.title = savedDocumentTitle;
+  });
+
+  // Handle direct Ctrl+P gracefully (never print a blank page)
+  window.addEventListener('beforeprint', () => {
+    const sheet = document.getElementById('printSheet');
+    if (document.body.classList.contains('has-print-sheet') && sheet && sheet.innerHTML.trim()) {
+      return;
+    }
+    if (QuizEngine.active && Array.isArray(QuizEngine.questions) && QuizEngine.questions.length > 0) {
+      const payload = getActiveQuizPrintPayload();
+      sheet.innerHTML = buildPrintSheetHtml(payload, QuizEngine.submitted ? 'withKey' : 'paper', !!QuizEngine.submitted);
+      document.body.classList.add('has-print-sheet');
+    } else {
+      document.body.classList.remove('has-print-sheet');
+    }
+  });
+
+  /* ------------------------------------------------------------------------
+     3. PUBLIC PRINT MODAL TRIGGERS
+     ------------------------------------------------------------------------ */
+  function openPrintModal(payload) {
+    if (!payload || !Array.isArray(payload.questions) || payload.questions.length === 0) {
+      alert('அச்சிட வினாக்கள் எதுவும் இல்லை. (No questions available to print.)');
+      return;
+    }
+    ensurePrintDOM();
+    activePrintPayload = payload;
+
+    const modal = document.getElementById('printOptionsModal');
+    const meta = document.getElementById('printModalMeta');
+    const total = payload.questions.length;
+    const timeMinutes = payload.timeMinutes || total;
+
+    meta.innerHTML = `
+      <strong>${escapeHTML(payload.title)}</strong><br>
+      வகுப்பு: <strong>${escapeHTML(payload.classLabel)}</strong> •
+      வினாக்கள்: <strong>${total}</strong> •
+      நேரம்: <strong>${timeMinutes} நிமிடங்கள்</strong>
+    `;
+
+    const modeVal = payload.defaultMode === 'withKey' ? 'withKey' : 'paper';
+    modal.querySelectorAll('input[name="printMode"]').forEach((r) => {
+      r.checked = r.value === modeVal;
+    });
+    document.getElementById('optPaperOnlyLabel').classList.toggle('selected', modeVal === 'paper');
+    document.getElementById('optWithKeyLabel').classList.toggle('selected', modeVal === 'withKey');
+    document.getElementById('printShowTagsToggle').checked = false;
+
+    modal.classList.add('open');
+  }
+
+  function getActiveQuizPrintPayload() {
+    const isFinal = String(QuizEngine.quizId || '').startsWith('final_mock_');
+    const classLabel = isFinal ? 'வகுப்புகள் 6–10 (ஒருங்கிணைந்த)' : `வகுப்பு ${appState.activeClass}`;
+    return {
+      title: QuizEngine.title || 'இலக்கணத் தேர்வு',
+      subtitle: QuizEngine.subtitle || '',
+      classLabel,
+      timeMinutes: QuizEngine.questions.length,
+      questions: QuizEngine.questions,
+      suggestedFilename: QuizEngine.quizId || 'tamil_ilakkanam_quiz',
+      defaultMode: QuizEngine.submitted ? 'withKey' : 'paper'
+    };
+  }
+
+  window.openPrintModalFromStore = function openPrintModalFromStore(sourceName, cls, idx) {
+    const store = sourceName === 'MOCK_EXAMS' ? MOCK_EXAMS : CHAPTER_QUIZZES;
+    const quiz = (store[cls] || [])[idx];
+    if (!quiz) return;
+    openPrintModal({
+      title: quiz.title,
+      subtitle: quiz.chapter || (sourceName === 'MOCK_EXAMS' ? 'முழு மாதிரித் தேர்வு' : 'இயல் தேர்வு'),
+      classLabel: `வகுப்பு ${cls}`,
+      timeMinutes: (quiz.questions || []).length,
+      questions: quiz.questions || [],
+      suggestedFilename: `class${cls}_${quiz.id || 'quiz'}`,
+      defaultMode: 'paper'
+    });
+  };
+
+  window.openPrintModalFromFinal = function openPrintModalFromFinal(idx) {
+    const mock = FINAL_MOCKS[idx];
+    if (!mock) return;
+    openPrintModal({
+      title: mock.title,
+      subtitle: mock.subtitle,
+      classLabel: 'வகுப்புகள் 6–10 (ஒருங்கிணைந்த)',
+      timeMinutes: mock.questions.length,
+      questions: mock.questions,
+      suggestedFilename: mock.id || `final_mock_${idx + 1}`,
+      defaultMode: 'paper'
+    });
+  };
+
+  window.openPrintModalActive = function openPrintModalActive() {
+    if (!QuizEngine.active || !Array.isArray(QuizEngine.questions) || !QuizEngine.questions.length) return;
+    openPrintModal(getActiveQuizPrintPayload());
+  };
+
+  // Expose lightweight preview helper for automated QA inspection
+  window.__buildPrintSheetPreview = buildPrintSheetHtml;
+
+  /* ------------------------------------------------------------------------
+     4. ADD "🖨️ Print / Save as PDF" TO EVERY QUIZ, MOCK, FINAL & RESULT VIEW
+     ------------------------------------------------------------------------ */
+  // 4A. Chapter Quizzes & Class Mock Exams list cards
+  renderQuizList = function renderQuizListWithPrint(cls, list, heading) {
+    const ws = document.getElementById('mainWorkspace');
+    const keyName = currentView === 'mocks' ? 'MOCK_EXAMS' : 'CHAPTER_QUIZZES';
+
+    if (!list.length) {
+      ws.innerHTML = `
+        <div class="view-container">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">வகுப்பு ${cls} – ${heading}</h1>
+              <p class="page-subtitle">ஒரு வினாவிற்கு 1 நிமிடம் • விரிவான விளக்கம் &amp; பகுப்பாய்வு</p>
+            </div>
+          </div>
+          <div class="empty-state">
+            <div class="empty-state-icon">${currentView === 'mocks' ? '🏆' : '📝'}</div>
+            <h3>வகுப்பு ${cls} தேர்வுகள் இன்னும் சேர்க்கப்படவில்லை</h3>
+            <p><code>${keyName}[${cls}]</code> காலியாக உள்ளது.</p>
+            <button class="btn btn-primary btn-sm" onclick="launchEngineSelfTest()">🧪 Quiz Engine-ஐ சோதிக்க</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    ws.innerHTML = `
+      <div class="view-container">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">வகுப்பு ${cls} – ${heading}</h1>
+            <p class="page-subtitle">மொத்தத் தேர்வுகள்: ${list.length} • ஆஃப்லைன் A4 Print / PDF வசதியுடன்</p>
+          </div>
+        </div>
+        <div class="grid-3">
+          ${list.map((quiz, idx) => {
+            const qCount = (quiz.questions || []).length;
+            const best = appState.completedQuizzes[quiz.id];
+            return `
+              <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:14px;">
+                <div>
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                    <span class="badge badge-primary">${escapeHTML(quiz.chapter || `தேர்வு ${idx + 1}`)}</span>
+                    ${best ? `<span class="badge badge-success">சிறந்த மதிப்பெண்: ${best.percent}%</span>` : ''}
+                  </div>
+                  <h3 style="font-size:16px; margin-bottom:6px;">${escapeHTML(quiz.title)}</h3>
+                  <p style="font-size:13px; color:var(--text-muted);">
+                    ${qCount} வினாக்கள் • ${qCount} நிமிடங்கள்
+                  </p>
+                </div>
+                <div class="quiz-card-actions">
+                  <button class="btn btn-primary btn-sm" onclick="startListedQuiz('${keyName}', ${cls}, ${idx})">
+                    தேர்வைத் தொடங்கு →
+                  </button>
+                  <button class="btn btn-secondary btn-sm" onclick="openPrintModalFromStore('${keyName}', ${cls}, ${idx})">
+                    🖨️ Print / Save as PDF
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  };
+
+  // 4B. Final Combined Mock Exams view (wraps renderCurrentView to bypass closure scope)
+  function renderFinalMocksWithPrint() {
+    const ws = document.getElementById('mainWorkspace');
+    const totalDisjoint = FINAL_MOCKS.reduce((sum, fm) => sum + fm.questions.length, 0);
+
+    ws.innerHTML = `
+      <div class="view-container">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">👑 ஒருங்கிணைந்த இறுதி மாதிரித் தேர்வுகள் (வகுப்புகள் 6–10)</h1>
+            <p class="page-subtitle">அனைத்து ஐந்து வகுப்புகளும் இணைந்த முழு நீளத் தேர்வுகள் • A4 Print / PDF &amp; செயல்திறன் வரைபடத்துடன்</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="switchView('qa')">🧪 QA சரிபார்ப்பு</button>
+        </div>
+
+        <div class="final-hero">
+          <div class="grid-4">
+            <div class="stat-card">
+              <span class="stat-label">மொத்தத் தேர்வுகள்</span>
+              <span class="stat-value" style="color:var(--primary)">${FINAL_MOCKS.length}</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">மொத்த தனி வினாக்கள்</span>
+              <span class="stat-value">${totalDisjoint}</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">வகுப்புப் பங்கீடு</span>
+              <span class="stat-value" style="font-size:20px;">20 × 5 = 100</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">கடின நிலை விகிதம்</span>
+              <span class="stat-value" style="font-size:20px;">60 MOT / 40 HOT</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          ${FINAL_MOCKS.map((fm, idx) => {
+            const best = appState.completedQuizzes[fm.id];
+            const motCount = fm.questions.filter((q) => String(q.tag).toUpperCase() === 'MOT').length;
+            const hotCount = fm.questions.filter((q) => String(q.tag).toUpperCase() === 'HOT').length;
+            const classCounts = [6, 7, 8, 9, 10].map((c) => fm.questions.filter((q) => q.sourceClass === c).length);
+
+            return `
+              <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:14px;">
+                <div>
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+                    <span class="badge badge-primary">100 வினா • 100 நிமிடம்</span>
+                    ${best ? `<span class="badge badge-success">சிறந்தது: ${best.percent}%</span>` : '<span class="badge badge-warning">எழுதவில்லை</span>'}
+                  </div>
+                  <h3 style="font-size:17px; margin-bottom:6px;">${escapeHTML(fm.title)}</h3>
+                  <p style="font-size:13px; color:var(--text-secondary); margin-bottom:10px;">${escapeHTML(fm.subtitle)}</p>
+                  <div class="class-pill-row">
+                    ${[6, 7, 8, 9, 10].map((c, i) => `<span class="badge badge-mot">வ.${c}: ${classCounts[i]}</span>`).join('')}
+                  </div>
+                  <div style="font-size:12px; color:var(--text-muted); font-weight:700;">
+                    MOT: ${motCount} (${Math.round((motCount / fm.questions.length) * 100)}%) •
+                    HOT: ${hotCount} (${Math.round((hotCount / fm.questions.length) * 100)}%)
+                  </div>
+                </div>
+                <div class="quiz-card-actions">
+                  <button class="btn btn-primary btn-sm" onclick="startFinalMock(${idx})">
+                    தேர்வைத் தொடங்கு →
+                  </button>
+                  <button class="btn btn-secondary btn-sm" onclick="openPrintModalFromFinal(${idx})">
+                    🖨️ Print / Save as PDF
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  // 4C. Active Quiz screen — inject "🖨️ Print / Save as PDF" into topbar
+  const prevRenderActiveQuiz = QuizEngine.renderActiveQuiz.bind(QuizEngine);
+  QuizEngine.renderActiveQuiz = function renderActiveQuizWithPrint() {
+    prevRenderActiveQuiz();
+    const timer = document.getElementById('quizTimerDisplay');
+    if (timer && timer.parentElement) {
+      timer.parentElement.classList.add('quiz-topbar-controls');
+      if (!timer.parentElement.querySelector('[data-print-active="1"]')) {
+        const printBtn = document.createElement('button');
+        printBtn.type = 'button';
+        printBtn.className = 'btn btn-secondary btn-sm';
+        printBtn.setAttribute('data-print-active', '1');
+        printBtn.textContent = '🖨️ Print / Save as PDF';
+        printBtn.addEventListener('click', () => window.openPrintModalActive());
+        timer.parentElement.insertBefore(printBtn, timer.nextSibling);
+      }
+    }
+  };
+
+  // 4D. Results screen — inject "🖨️ Print / Save as PDF" into results action buttons
+  const prevRenderResults = QuizEngine.renderResults.bind(QuizEngine);
+  QuizEngine.renderResults = function renderResultsWithPrint(results, xpEarned, autoSubmitted) {
+    prevRenderResults(results, xpEarned, autoSubmitted);
+    const header = document.querySelector('.results-hero .page-header');
+    if (!header) return;
+    const actionWrap = header.children[1];
+    if (actionWrap && !actionWrap.querySelector('[data-print-results="1"]')) {
+      const printBtn = document.createElement('button');
+      printBtn.type = 'button';
+      printBtn.className = 'btn btn-secondary btn-sm';
+      printBtn.setAttribute('data-print-results', '1');
+      printBtn.textContent = '🖨️ Print / Save as PDF';
+      printBtn.addEventListener('click', () => window.openPrintModalActive());
+      actionWrap.insertBefore(printBtn, actionWrap.lastElementChild);
+    }
+  };
+
+  // Clean up stray class phrasing spotted in Class 8 c8_q1_25
+  if (CHAPTER_QUIZZES[8] && CHAPTER_QUIZZES[8][0]) {
+    const c8q25 = (CHAPTER_QUIZZES[8][0].questions || []).find((q) => q.id === 'c8_q1_25');
+    if (c8q25) {
+      c8q25.question = 'மெய்யெழுத்துகள் அனைத்தும் எவ்வளவு மாத்திரை அளவு ஒலிப்பவை?';
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     5. ENHANCED FINAL QA AUDIT (Duplicates + Distractors + Print/PDF + UI + LS)
+     ------------------------------------------------------------------------ */
+  const prevRunQA = window.runAutomatedQAAudit;
+  window.runAutomatedQAAudit = function runAutomatedQAAuditV2() {
+    const checks = typeof prevRunQA === 'function' ? prevRunQA() : [];
+
+    const norm = (s) =>
+      String(s || '')
+        .replace(/[\s\n\r\t]+/g, ' ')
+        .replace(/["'“”‘’.,:;?!()[\]{}\-–—]/g, '')
+        .trim()
+        .toLowerCase();
+
+    // Extra Check A: Within-class mock duplicates (each class's 100-Q mock)
+    const mockDupIssues = [];
+    [6, 7, 8, 9, 10].forEach((cls) => {
+      (MOCK_EXAMS[cls] || []).forEach((exam) => {
+        const seen = new Set();
+        let dups = 0;
+        (exam.questions || []).forEach((q) => {
+          const sig = norm(q.question);
+          if (seen.has(sig)) dups++;
+          seen.add(sig);
+        });
+        if (dups > 0) mockDupIssues.push(`Class ${cls} ${exam.id}: ${dups} internal duplicate(s)`);
+      });
+    });
+
+    checks.push({
+      title: '6. Class Mock Exams (6–10) Internal Duplicate Check',
+      status: mockDupIssues.length === 0 ? 'pass' : 'fail',
+      detail: mockDupIssues.length === 0
+        ? 'All Class 6–10 mock exams verified: zero duplicate questions inside any mock.'
+        : `${mockDupIssues.length} class mock(s) contain duplicates.`,
+      issues: mockDupIssues
+    });
+
+    // Extra Check B: Print / Save as PDF & @media print A4 Readiness Probe
+    const printIssues = [];
+    const printSheet = document.getElementById('printSheet');
+    const printModal = document.getElementById('printOptionsModal');
+    const printStyle = document.getElementById('print-pdf-module-styles');
+
+    if (!printSheet || printSheet.parentElement !== document.body) {
+      printIssues.push('#printSheet missing or not a direct child of <body>.');
+    }
+    if (!printModal) printIssues.push('#printOptionsModal missing.');
+    if (!printStyle || !printStyle.textContent.includes('@media print')) {
+      printIssues.push('Dedicated @media print CSS block not found.');
+    }
+    if (!printStyle || !printStyle.textContent.includes('size: A4')) {
+      printIssues.push('A4 @page size rule missing.');
+    }
+    if (!printStyle || !printStyle.textContent.includes('break-inside: avoid')) {
+      printIssues.push('break-inside: avoid rule missing for question cards.');
+    }
+    if (!printStyle || !printStyle.textContent.includes('page-break-before: always')) {
+      printIssues.push('page-break-before: always rule missing for answer key page.');
+    }
+
+    // Dry-run HTML builder on Final Mock 1 (if loaded)
+    if (FINAL_MOCKS[0]) {
+      const samplePaper = buildPrintSheetHtml(
+        {
+          title: FINAL_MOCKS[0].title,
+          subtitle: FINAL_MOCKS[0].subtitle,
+          classLabel: 'வகுப்புகள் 6–10',
+          questions: FINAL_MOCKS[0].questions
+        },
+        'paper',
+        false
+      );
+      const sampleKey = buildPrintSheetHtml(
+        {
+          title: FINAL_MOCKS[0].title,
+          subtitle: FINAL_MOCKS[0].subtitle,
+          classLabel: 'வகுப்புகள் 6–10',
+          questions: FINAL_MOCKS[0].questions
+        },
+        'withKey',
+        true
+      );
+      if (samplePaper.includes('print-answer-key-section')) {
+        printIssues.push('Question Paper Only mode leaked the answer key section!');
+      }
+      if (!sampleKey.includes('print-answer-key-section')) {
+        printIssues.push('Paper + Answer Key mode did not emit the answer key section.');
+      }
+      if (!samplePaper.includes('மாணவர் பெயர்') || !samplePaper.includes('தேதி')) {
+        printIssues.push('Exam header Student Name / Date blanks missing.');
+      }
+    }
+
+    // Verify all UI controls & Theme/Sidebar buttons exist
+    const missingControls = ['sidebarToggleBtn', 'themeToggleBtn', 'classSwitcher', 'xpCounter', 'overallProgressText'].filter(
+      (id) => !document.getElementById(id)
+    );
+    if (missingControls.length) {
+      printIssues.push(`Missing core controls: ${missingControls.join(', ')}`);
+    }
+
+    checks.push({
+      title: '7. Print / Save as PDF (@media print A4) & Core UI Controls Probe',
+      status: printIssues.length === 0 ? 'pass' : 'fail',
+      detail: printIssues.length === 0
+        ? 'Verified #printSheet sibling placement, A4 @page, break-inside: avoid, page-break-before: always, Paper-Only isolation, Answer Key generation, and all header/sidebar/theme controls.'
+        : `${printIssues.length} print/UI issue(s) detected.`,
+      issues: printIssues
+    });
+
+    const qaBadge = document.getElementById('countQA');
+    if (qaBadge) {
+      const failCount = checks.filter((c) => c.status === 'fail').length;
+      const warnCount = checks.filter((c) => c.status === 'warn').length;
+      qaBadge.textContent = failCount > 0 ? `${failCount}F` : (warnCount > 0 ? `${warnCount}W` : 'OK');
+    }
+
+    return checks;
+  };
+
+  // Override renderCurrentView so 'finals' uses the Print-enabled cards & 'qa' uses V2 checks
+  const prevRenderCurrentView = renderCurrentView;
+  renderCurrentView = function renderCurrentViewWithPrint() {
+    if (currentView === 'finals') {
+      if (QuizEngine.active) {
+        QuizEngine.stopTimer();
+        QuizEngine.active = false;
+      }
+      updateSidebarCounts();
+      renderFinalMocksWithPrint();
+      return;
+    }
+    prevRenderCurrentView();
+  };
+
+  // Refresh view if user already finished loading
+  if (document.readyState !== 'loading') {
+    updateSidebarCounts();
+    renderCurrentView();
+  }
+})();
